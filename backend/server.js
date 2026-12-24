@@ -9,17 +9,57 @@ const swaggerJsdoc = require('swagger-jsdoc')
 
 const app = express()
 const PORT = process.env.PORT || 3001
-const JWT_SECRET = process.env.JWT_SECRET || 'default-secret'
+
+// Khóa ký thẻ đăng nhập phải do bạn đặt. Không có khóa mặc định: ai đọc mã nguồn cũng làm giả được thẻ.
+// Thiếu khóa thì đăng ký/đăng nhập tạm tắt, còn chơi và bảng điểm vẫn chạy.
+const RAW_SECRET = process.env.JWT_SECRET || ''
+const JWT_SECRET = RAW_SECRET.length >= 24 && RAW_SECRET !== 'default-secret' ? RAW_SECRET : null
+if (!JWT_SECRET) console.warn('JWT_SECRET chưa đặt hoặc ngắn hơn 24 ký tự: đăng nhập đang tắt')
+const JWT_ALG = 'HS256'
+const MAX_SCORE = 100000
 
 // Supabase client
 const supabase = createClient(
     process.env.SUPABASE_URL,
-    process.env.SUPABASE_ANON_KEY
+    // khóa service chỉ để ở biến môi trường của backend, cần có khi bật supabase/harden_policies.sql
+    process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY
 )
 
 // Middleware
-app.use(cors())
-app.use(express.json())
+app.disable('x-powered-by')
+app.set('trust proxy', 1)
+const ALLOWED = (process.env.CORS_ORIGIN || '').split(',').map((x) => x.trim()).filter(Boolean)
+app.use(cors(ALLOWED.length ? { origin: ALLOWED } : {}))
+app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff')
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin')
+    next()
+})
+app.use(express.json({ limit: '10kb' }))
+
+// Giới hạn số lần gọi theo địa chỉ mạng, giữ trong bộ nhớ nên không cần thêm thư viện.
+function rateLimit(max, windowMs) {
+    const hits = new Map()
+    return (req, res, next) => {
+        const now = Date.now()
+        if (hits.size > 5000) for (const [k, v] of hits) if (now > v.until) hits.delete(k)
+        const key = req.ip || '?'
+        let h = hits.get(key)
+        if (!h || now > h.until) { h = { n: 0, until: now + windowMs }; hits.set(key, h) }
+        if (++h.n > max) {
+            res.setHeader('Retry-After', Math.ceil((h.until - now) / 1000))
+            return res.status(429).json({ error: 'Too many requests, please try again later' })
+        }
+        next()
+    }
+}
+const authLimit = rateLimit(Number(process.env.AUTH_LIMIT) || 15, 10 * 60 * 1000)
+const scoreLimit = rateLimit(Number(process.env.SCORE_LIMIT) || 60, 60 * 1000)
+
+function needSecret(req, res, next) {
+    if (!JWT_SECRET) return res.status(503).json({ error: 'Login is not available right now' })
+    next()
+}
 
 // ─── Swagger Setup ───────────────────────────────────────────────────────────
 
@@ -76,7 +116,8 @@ const swaggerSpec = swaggerJsdoc({
     apis: [__filename],
 })
 
-app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(swaggerSpec, {
+// trang tài liệu API chỉ mở khi chạy trên máy lập trình viên
+if (process.env.NODE_ENV !== 'production') app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(swaggerSpec, {
     customCss: '.swagger-ui .topbar { display: none }',
     customSiteTitle: 'Flappy Bird API Docs',
 }))
@@ -87,8 +128,9 @@ function authenticateToken(req, res, next) {
     const authHeader = req.headers['authorization']
     const token = authHeader && authHeader.split(' ')[1]
     if (!token) return res.status(401).json({ error: 'Token required' })
+    if (!JWT_SECRET) return res.status(503).json({ error: 'Login is not available right now' })
 
-    jwt.verify(token, JWT_SECRET, (err, payload) => {
+    jwt.verify(token, JWT_SECRET, { algorithms: [JWT_ALG] }, (err, payload) => {
         if (err) return res.status(403).json({ error: 'Invalid or expired token' })
         req.user = payload
         next()
@@ -98,8 +140,8 @@ function authenticateToken(req, res, next) {
 function optionalAuth(req, res, next) {
     const authHeader = req.headers['authorization']
     const token = authHeader && authHeader.split(' ')[1]
-    if (token) {
-        jwt.verify(token, JWT_SECRET, (err, payload) => {
+    if (token && JWT_SECRET) {
+        jwt.verify(token, JWT_SECRET, { algorithms: [JWT_ALG] }, (err, payload) => {
             if (!err) req.user = payload
         })
     }
@@ -128,7 +170,7 @@ function optionalAuth(req, res, next) {
  *                 maxLength: 20
  *               password:
  *                 type: string
- *                 minLength: 4
+ *                 minLength: 8
  *     responses:
  *       201:
  *         description: Player registered successfully
@@ -145,16 +187,15 @@ function optionalAuth(req, res, next) {
  *       409:
  *         description: Username already taken
  */
-app.post('/api/auth/register', async (req, res) => {
+app.post('/api/auth/register', authLimit, needSecret, async (req, res) => {
     try {
-        console.log('Register request body:', req.body)
-        const { username, password } = req.body
+        const { username, password } = req.body || {}
 
         if (!username || typeof username !== 'string' || username.trim().length < 2 || username.trim().length > 20) {
             return res.status(400).json({ error: 'Username must be 2-20 characters' })
         }
-        if (!password || typeof password !== 'string' || password.length < 4) {
-            return res.status(400).json({ error: 'Password must be at least 4 characters' })
+        if (!password || typeof password !== 'string' || password.length < 8 || password.length > 72) {
+            return res.status(400).json({ error: 'Password must be 8-72 characters' })
         }
 
         const cleanUsername = username.trim()
@@ -174,7 +215,7 @@ app.post('/api/auth/register', async (req, res) => {
             return res.status(500).json({ error: 'Failed to register' })
         }
 
-        const token = jwt.sign({ id: data.id, username: data.username }, JWT_SECRET, { expiresIn: '7d' })
+        const token = jwt.sign({ id: data.id, username: data.username }, JWT_SECRET, { expiresIn: '7d', algorithm: JWT_ALG })
 
         res.status(201).json({ message: 'Registered successfully', player: data, token })
     } catch (err) {
@@ -213,12 +254,11 @@ app.post('/api/auth/register', async (req, res) => {
  *       401:
  *         description: Invalid credentials
  */
-app.post('/api/auth/login', async (req, res) => {
+app.post('/api/auth/login', authLimit, needSecret, async (req, res) => {
     try {
-        console.log('Login request body:', req.body)
-        const { username, password } = req.body
+        const { username, password } = req.body || {}
 
-        if (!username || !password) {
+        if (typeof username !== 'string' || typeof password !== 'string' || !username || !password || password.length > 200) {
             return res.status(400).json({ error: 'Username and password required' })
         }
 
@@ -243,7 +283,7 @@ app.post('/api/auth/login', async (req, res) => {
             .update({ is_online: true, last_login: new Date().toISOString() })
             .eq('id', player.id)
 
-        const token = jwt.sign({ id: player.id, username: player.username }, JWT_SECRET, { expiresIn: '7d' })
+        const token = jwt.sign({ id: player.id, username: player.username }, JWT_SECRET, { expiresIn: '7d', algorithm: JWT_ALG })
 
         const { password_hash, ...safePlayer } = player
         safePlayer.is_online = true
@@ -358,11 +398,11 @@ app.get('/api/auth/me', authenticateToken, async (req, res) => {
  *       400:
  *         description: Invalid score
  */
-app.post('/api/scores', optionalAuth, async (req, res) => {
+app.post('/api/scores', scoreLimit, optionalAuth, async (req, res) => {
     try {
-        const { player_name, score } = req.body
+        const { player_name, score } = req.body || {}
 
-        if (typeof score !== 'number' || score < 0) {
+        if (!Number.isInteger(score) || score < 0 || score > MAX_SCORE) {
             return res.status(400).json({ error: 'Invalid score' })
         }
 
